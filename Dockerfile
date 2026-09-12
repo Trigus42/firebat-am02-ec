@@ -1,4 +1,4 @@
-FROM golang:1.24-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
@@ -9,5 +9,4 @@ FROM scratch
 COPY --from=build /firebat-ec /firebat-ec
 USER 0:0
 ENTRYPOINT ["/firebat-ec"]
-CMD ["daemon"]
 CMD ["daemon"]

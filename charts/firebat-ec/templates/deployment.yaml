@@ -41,29 +41,27 @@ spec:
             - -config
             - /etc/firebat-ec/config.json
           securityContext:
-            # Privileged is required because the container needs access to
-            # /dev/port, and the device cgroup in Kubernetes blocks access to
-            # character devices in non-privileged containers regardless of
-            # capabilities. CAP_SYS_RAWIO alone is insufficient.
-            privileged: true
+            # The daemon talks to the EC via x86 IO ports (0x62/0x66) using the
+            # ioperm(2) syscall + IN/OUT instructions. This requires CAP_SYS_RAWIO
+            # but does NOT require full privileged mode or the legacy /dev/port
+            # device (absent on kernels without CONFIG_DEVPORT, e.g. Talos >= 1.14).
+            privileged: false
             runAsNonRoot: false
             runAsUser: 0
-            allowPrivilegeEscalation: true
+            allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - SYS_RAWIO
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/firebat-ec
               readOnly: true
-            - name: dev-port
-              mountPath: /dev/port
-              readOnly: false
       volumes:
         - name: config
           configMap:
             name: {{ include "firebat-ec.fullname" . }}
-        - name: dev-port
-          hostPath:
-            path: /dev/port
-            type: CharDevice

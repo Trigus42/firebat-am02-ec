@@ -15,8 +15,12 @@ Provides direct fan speed control, temperature monitoring, and a fan curve daemo
 
 ## Requirements
 
-- Privileged access to `/dev/port` (root, or a privileged container)
-- Go 1.24+ (for building)
+- `CAP_SYS_RAWIO` and root (or a container granting it) for x86 IO port access
+  via `ioperm(2)`. Full privileged mode and the legacy `/dev/port` device are
+  **not** required — this works on kernels built without `CONFIG_DEVPORT`
+  (e.g. Talos Linux >= v1.14.0).
+- Linux on amd64 (the FIREBAT AM02 / ARB19L-F board)
+- Go 1.27+ (for building)
 
 ## Installation
 
