@@ -103,9 +103,30 @@ func main() {
   ],
   "interval_seconds": 5,
   "hysteresis_degrees": 2,
-  "smoothing_factor": 0.3
+  "smoothing_factor": 0.3,
+  "step_down_interval_seconds": 60
 }
 ```
+
+The daemon applies the initial duty immediately, then polls every `interval_seconds`.
+
+- **Hysteresis:** `hysteresis_degrees` shifts the hotter of raw and smoothed
+  temperatures warmer by that
+  many degrees. For example, with 5°C hysteresis, a cooling reading of 70°C
+  uses the duty for 75°C. Cooling duty never falls below the raw-temperature
+  requirement. Hysteresis never blocks a speed increase.
+- **Step-down interval:** `step_down_interval_seconds` requires the cooling
+  target to remain below the current duty continuously before reducing speed.
+  Reheating to the current target, a speed increase, or a sensor/write failure
+  resets the timer. Each successful decrease starts a fresh interval.
+  Omitted or zero means no additional delay.
+- **Smoothing:** the moving average is `factor × previous + (1 − factor) × raw`.
+  `0` disables it; values must be in `[0, 1)`. Increases use the hotter of the
+  raw and smoothed readings, so smoothing cannot delay a response to heat.
+
+Cooling settings can be specified globally or overridden inside each `fans`
+entry. Explicit zero overrides are respected. The daemon reasserts the held
+or selected duty every poll, even while cooling controls suppress decreases.
 
 ## How It Works
 

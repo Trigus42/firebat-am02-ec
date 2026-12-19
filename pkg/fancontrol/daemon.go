@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
-
-	"github.com/Trigus42/firebat-am02-ec/pkg/device"
 )
 
 // CurvePoint defines one point on the fan curve.
@@ -22,28 +20,43 @@ type CurvePoint struct {
 	DutyPercent int // Fan duty cycle at this temperature (0–100).
 }
 
+// FanController controls a fan's manual duty and automatic mode.
+type FanController interface {
+	SetDuty(int) error
+	SetAuto() error
+}
+
+// TemperatureSensor reads a fan's temperature source.
+type TemperatureSensor interface {
+	ReadCelsius() (int, error)
+}
+
 // FanConfig holds the curve and settings for a single fan.
 type FanConfig struct {
 	// Name is used in log messages (e.g. "fan1", "fan2").
 	Name string
 
 	// Fan is the hardware fan to control.
-	Fan *device.Fan
+	Fan FanController
 
 	// Sensor is the temperature source for this fan's curve.
-	Sensor *device.ThermalSensor
+	Sensor TemperatureSensor
 
 	// Curve maps temperatures to fan duty cycles.
 	// Must be sorted by TempC in ascending order.
 	Curve []CurvePoint
 
-	// HysteresisDegrees prevents duty changes unless temperature has moved
-	// at least this many degrees from the last adjustment point.
+	// HysteresisDegrees shifts the cooling curve this many degrees warmer.
+	// It only delays decreases; increases always follow the hotter of the raw
+	// and smoothed temperatures.
 	HysteresisDegrees int
 
-	// SmoothingFactor controls the exponential moving average for temperature.
-	// Range: 0.0 (no smoothing, instant response) to 1.0 (ignores new readings).
-	// Recommended: 0.3–0.7.
+	// StepDownInterval requires a continuously lower cooling target for this
+	// duration before decreasing duty. Zero disables the delay.
+	StepDownInterval time.Duration
+
+	// SmoothingFactor weights the previous temperature in the moving average.
+	// Range: [0, 1). Zero disables smoothing. Increases bypass smoothing lag.
 	SmoothingFactor float64
 }
 
@@ -93,6 +106,7 @@ type fanState struct {
 	smoothedTemp float64
 	lastDuty     int
 	initialized  bool
+	coolingSince time.Time
 }
 
 // Daemon runs the fan control loop.
@@ -135,6 +149,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		states[i].lastDuty = -1
 	}
 
+	for i := range d.config.Fans {
+		d.updateFan(&states[i], &d.config.Fans[i], time.Now)
+	}
+
 	ticker := time.NewTicker(d.config.Interval)
 	defer ticker.Stop()
 
@@ -143,21 +161,43 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			for i, fc := range d.config.Fans {
-				d.updateFan(&states[i], &fc)
+			for i := range d.config.Fans {
+				d.updateFan(&states[i], &d.config.Fans[i], time.Now)
 			}
 		}
 	}
 }
 
-func (d *Daemon) updateFan(state *fanState, fc *FanConfig) {
+func (d *Daemon) updateFan(state *fanState, fc *FanConfig, now func() time.Time) {
 	temp, err := fc.Sensor.ReadCelsius()
 	if err != nil {
+		state.coolingSince = time.Time{}
 		d.logger.Error("failed to read temperature", "fan", fc.Name, "error", err)
 		return
 	}
 
-	// Exponential moving average for stable readings.
+	targetDuty := state.targetDuty(temp, now(), fc)
+
+	// Reassert even a held duty to correct external manual changes.
+	if err := fc.Fan.SetDuty(targetDuty); err != nil {
+		state.coolingSince = time.Time{}
+		d.logger.Error("failed to set fan duty", "fan", fc.Name, "duty", targetDuty, "error", err)
+		return
+	}
+
+	if targetDuty != state.lastDuty {
+		d.logger.Info("fan duty adjusted",
+			"fan", fc.Name,
+			"temp_raw", temp,
+			"temp_avg", fmt.Sprintf("%.1f", state.smoothedTemp),
+			"duty", targetDuty,
+		)
+		state.coolingSince = time.Time{}
+	}
+	state.lastDuty = targetDuty
+}
+
+func (state *fanState) targetDuty(temp int, now time.Time, fc *FanConfig) int {
 	if !state.initialized {
 		state.smoothedTemp = float64(temp)
 		state.initialized = true
@@ -166,27 +206,26 @@ func (d *Daemon) updateFan(state *fanState, fc *FanConfig) {
 		state.smoothedTemp = alpha*state.smoothedTemp + (1-alpha)*float64(temp)
 	}
 
-	targetDuty := Interpolate(state.smoothedTemp, fc.Curve)
-
-	// Always enforce the target duty. This corrects any external manual
-	// changes (e.g. via "fan set") and ensures the daemon stays in control.
-	// Only apply hysteresis to suppress log spam — we still write the duty.
-	shouldLog := state.lastDuty < 0 || abs(targetDuty-state.lastDuty) >= 3
-
-	if err := fc.Fan.SetDuty(targetDuty); err != nil {
-		d.logger.Error("failed to set fan duty", "fan", fc.Name, "duty", targetDuty, "error", err)
-		return
+	// Never let smoothing or cooling controls postpone a required increase.
+	controlTemp := max(float64(temp), state.smoothedTemp)
+	target := Interpolate(controlTemp, fc.Curve)
+	if state.lastDuty < 0 || target >= state.lastDuty {
+		state.coolingSince = time.Time{}
+		return target
 	}
 
-	if shouldLog && targetDuty != state.lastDuty {
-		d.logger.Info("fan duty adjusted",
-			"fan", fc.Name,
-			"temp_raw", temp,
-			"temp_avg", fmt.Sprintf("%.1f", state.smoothedTemp),
-			"duty", targetDuty,
-		)
+	coolingTarget := max(target, Interpolate(controlTemp+float64(fc.HysteresisDegrees), fc.Curve))
+	if coolingTarget >= state.lastDuty {
+		state.coolingSince = time.Time{}
+		return state.lastDuty
 	}
-	state.lastDuty = targetDuty
+	if state.coolingSince.IsZero() {
+		state.coolingSince = now
+	}
+	if now.Sub(state.coolingSince) < fc.StepDownInterval {
+		return state.lastDuty
+	}
+	return coolingTarget
 }
 
 // Interpolate maps a temperature to a duty cycle using piecewise linear interpolation.
@@ -219,11 +258,4 @@ func Interpolate(temp float64, curve []CurvePoint) int {
 	}
 
 	return curve[len(curve)-1].DutyPercent
-}
-
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
 }

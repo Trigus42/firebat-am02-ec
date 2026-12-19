@@ -73,22 +73,6 @@ func TestInterpolateSinglePoint(t *testing.T) {
 	}
 }
 
-func TestAbs(t *testing.T) {
-	tests := []struct {
-		input int
-		want  int
-	}{
-		{5, 5},
-		{-5, 5},
-		{0, 0},
-	}
-	for _, tt := range tests {
-		if got := abs(tt.input); got != tt.want {
-			t.Errorf("abs(%d) = %d, want %d", tt.input, got, tt.want)
-		}
-	}
-}
-
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 

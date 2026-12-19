@@ -199,22 +199,24 @@ func parseFanArgs(controller *ec.EC, args []string) ([]fanRef, []string) {
 // daemonConfig is the JSON configuration file format.
 type daemonConfig struct {
 	// Legacy single-curve format (applies to all fans).
-	Curve             []curvePointJSON `json:"fan_curve,omitempty"`
-	IntervalSeconds   int              `json:"interval_seconds"`
-	HysteresisDegrees int              `json:"hysteresis_degrees,omitempty"`
-	SmoothingFactor   float64          `json:"smoothing_factor,omitempty"`
+	Curve                   []curvePointJSON `json:"fan_curve,omitempty"`
+	IntervalSeconds         int              `json:"interval_seconds"`
+	HysteresisDegrees       *int             `json:"hysteresis_degrees,omitempty"`
+	SmoothingFactor         *float64         `json:"smoothing_factor,omitempty"`
+	StepDownIntervalSeconds int              `json:"step_down_interval_seconds,omitempty"`
 
 	// Per-fan configuration (takes precedence over top-level curve).
 	Fans []fanConfigJSON `json:"fans,omitempty"`
 }
 
 type fanConfigJSON struct {
-	Name              string           `json:"name"`
-	Fan               int              `json:"fan"`    // 1 or 2
-	Sensor            string           `json:"sensor"` // "cpu" or "gpu"
-	Curve             []curvePointJSON `json:"fan_curve"`
-	HysteresisDegrees *int             `json:"hysteresis_degrees,omitempty"`
-	SmoothingFactor   *float64         `json:"smoothing_factor,omitempty"`
+	Name                    string           `json:"name"`
+	Fan                     int              `json:"fan"`    // 1 or 2
+	Sensor                  string           `json:"sensor"` // "cpu" or "gpu"
+	Curve                   []curvePointJSON `json:"fan_curve"`
+	HysteresisDegrees       *int             `json:"hysteresis_degrees,omitempty"`
+	SmoothingFactor         *float64         `json:"smoothing_factor,omitempty"`
+	StepDownIntervalSeconds *int             `json:"step_down_interval_seconds,omitempty"`
 }
 
 type curvePointJSON struct {
@@ -287,6 +289,9 @@ func loadDaemonConfig(path string, controller *ec.EC) (fancontrol.Config, error)
 	}
 
 	cfg := fancontrol.Config{}
+	if raw.IntervalSeconds < 0 || time.Duration(raw.IntervalSeconds) > time.Duration(1<<63-1)/time.Second {
+		return cfg, fmt.Errorf("interval_seconds must be nonnegative and fit a duration")
+	}
 
 	if raw.IntervalSeconds > 0 {
 		cfg.Interval = time.Duration(raw.IntervalSeconds) * time.Second
@@ -297,11 +302,14 @@ func loadDaemonConfig(path string, controller *ec.EC) (fancontrol.Config, error)
 	// Defaults for per-fan settings.
 	defaultHysteresis := 2
 	defaultSmoothing := 0.3
-	if raw.HysteresisDegrees > 0 {
-		defaultHysteresis = raw.HysteresisDegrees
+	if raw.HysteresisDegrees != nil {
+		defaultHysteresis = *raw.HysteresisDegrees
 	}
-	if raw.SmoothingFactor > 0 {
-		defaultSmoothing = raw.SmoothingFactor
+	if raw.SmoothingFactor != nil {
+		defaultSmoothing = *raw.SmoothingFactor
+	}
+	if err := validateCooling(defaultHysteresis, defaultSmoothing, raw.StepDownIntervalSeconds); err != nil {
+		return cfg, err
 	}
 
 	if len(raw.Fans) > 0 {
@@ -320,6 +328,14 @@ func loadDaemonConfig(path string, controller *ec.EC) (fancontrol.Config, error)
 			smoothing := defaultSmoothing
 			if fc.SmoothingFactor != nil {
 				smoothing = *fc.SmoothingFactor
+			}
+
+			stepDown := raw.StepDownIntervalSeconds
+			if fc.StepDownIntervalSeconds != nil {
+				stepDown = *fc.StepDownIntervalSeconds
+			}
+			if err := validateCooling(hysteresis, smoothing, stepDown); err != nil {
+				return cfg, fmt.Errorf("fan config %q: %w", fc.Name, err)
 			}
 
 			var curve []fancontrol.CurvePoint
@@ -342,6 +358,7 @@ func loadDaemonConfig(path string, controller *ec.EC) (fancontrol.Config, error)
 				Curve:             curve,
 				HysteresisDegrees: hysteresis,
 				SmoothingFactor:   smoothing,
+				StepDownInterval:  time.Duration(stepDown) * time.Second,
 			})
 		}
 	} else {
@@ -364,11 +381,25 @@ func loadDaemonConfig(path string, controller *ec.EC) (fancontrol.Config, error)
 				Curve:             curve,
 				HysteresisDegrees: defaultHysteresis,
 				SmoothingFactor:   defaultSmoothing,
+				StepDownInterval:  time.Duration(raw.StepDownIntervalSeconds) * time.Second,
 			})
 		}
 	}
 
 	return cfg, nil
+}
+
+func validateCooling(hysteresis int, smoothing float64, stepDown int) error {
+	if hysteresis < 0 {
+		return fmt.Errorf("hysteresis_degrees must be nonnegative")
+	}
+	if smoothing < 0 || smoothing >= 1 {
+		return fmt.Errorf("smoothing_factor must be in [0, 1)")
+	}
+	if stepDown < 0 || time.Duration(stepDown) > time.Duration(1<<63-1)/time.Second {
+		return fmt.Errorf("step_down_interval_seconds must be nonnegative and fit a duration")
+	}
+	return nil
 }
 
 func resolveSensor(controller *ec.EC, name string) *device.ThermalSensor {
